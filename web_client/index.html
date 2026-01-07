@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CosyVoice 实时语音合成客户端</title>
+    <!-- 引入样式 -->
+    <link rel="stylesheet" href="https://unpkg.com/element-plus/dist/index.css" />
+    <style>
+        body { margin: 0; padding: 0; background-color: #f5f7fa; font-family: 'Helvetica Neue', Helvetica, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', '微软雅黑', Arial, sans-serif; }
+        .app-container { max-width: 1200px; margin: 0 auto; padding: 20px; }
+        .header { background: #fff; padding: 20px; box-shadow: 0 2px 12px 0 rgba(0,0,0,0.1); margin-bottom: 20px; border-radius: 8px; display: flex; justify-content: space-between; align-items: center; }
+        .header h1 { margin: 0; font-size: 24px; color: #409EFF; }
+        .card-header { display: flex; justify-content: space-between; align-items: center; }
+        .status-dot { height: 10px; width: 10px; background-color: #bbb; border-radius: 50%; display: inline-block; margin-right: 5px; }
+        .status-dot.online { background-color: #67C23A; }
+        .status-dot.offline { background-color: #F56C6C; }
+        .log-box { background: #1e1e1e; color: #dadada; padding: 10px; border-radius: 4px; height: 300px; overflow-y: auto; font-family: monospace; font-size: 12px; margin-top: 20px; }
+        .log-line { margin: 2px 0; }
+        .log-info { color: #409EFF; }
+        .log-success { color: #67C23A; }
+        .log-error { color: #F56C6C; }
+        .log-warn { color: #E6A23C; }
+        .recording-box { border: 1px dashed #dcdfe6; border-radius: 4px; padding: 10px; text-align: center; margin-top: 10px; }
+        .recording-active { border-color: #F56C6C; background-color: #fef0f0; }
+        .result-box { margin-top: 20px; padding: 15px; background: #e1f3d8; border-radius: 4px; border: 1px solid #67C23A; display: block; }
+    </style>
+</head>
+<body>
+    <div id="app">
+        <div class="app-container">
+            <!-- 头部 -->
+            <div class="header">
+                <div style="display: flex; align-items: center;">
+                    <h1>🎙️ CosyVoice Web Client</h1>
+                    <el-tag size="small" style="margin-left: 15px;">v1.3</el-tag>
+                </div>
+                <div>
+                    <span class="status-dot" :class="{ online: serverStatus, offline: !serverStatus }"></span>
+                    <span style="font-size: 14px; color: #666;">
+                        {{ serverStatus ? '服务在线' : '服务未连接' }} ({{ serverUrl }})
+                    </span>
+                    <el-button type="text" @click="checkHealth" icon="el-icon-refresh">刷新</el-button>
+                </div>
+            </div>
+
+            <el-row :gutter="20">
+                <!-- 左侧：设置面板 -->
+                <el-col :span="9">
+                    <el-card>
+                        <template #header>
+                            <div class="card-header">
+                                <span>🛠️ 配置与音色</span>
+                            </div>
+                        </template>
+                        
+                        <el-form label-position="top">
+                            <el-form-item label="服务地址">
+                                <el-input v-model="serverUrl" placeholder="http://localhost:10096" @change="checkHealth"></el-input>
+                            </el-form-item>
+
+                            <el-divider></el-divider>
+
+                            <el-form-item label="合成模式">
+                                <el-radio-group v-model="mode" @change="handleModeChange" size="small">
+                                    <el-radio-button label="preset">预置音色</el-radio-button>
+                                    <el-radio-button label="clone">声音克隆 (Zero-Shot)</el-radio-button>
+                                </el-radio-group>
+                            </el-form-item>
+
+                            <!-- 预置音色模式 -->
+                            <div v-if="mode === 'preset'">
+                                <el-form-item label="选择音色">
+                                    <el-select v-model="selectedVoice" placeholder="请选择音色" style="width: 100%" @change="handlePresetChange">
+                                        <el-option
+                                            v-for="voice in availableVoices"
+                                            :key="voice"
+                                            :label="voice"
+                                            :value="voice">
+                                        </el-option>
+                                    </el-select>
+                                </el-form-item>
+                            </div>
+
+                            <!-- 克隆模式 -->
+                            <div v-else>
+                                <el-tabs v-model="cloneInputType" type="card">
+                                    <el-tab-pane label="文件上传" name="file">
+                                        <el-form-item label="参考音频 (WAV, 3-10秒)">
+                                            <input type="file" ref="fileInput" accept=".wav" @change="handleFileChange" style="width: 100%"/>
+                                            <div v-if="promptFile && cloneInputType === 'file'" style="margin-top: 5px; font-size: 12px; color: #67C23A;">
+                                                ✅ 已选择: {{ promptFile.name }}
+                                            </div>
+                                        </el-form-item>
+                                    </el-tab-pane>
+                                    <el-tab-pane label="麦克风录音" name="mic">
+                                        <div class="recording-box" :class="{ 'recording-active': isRecording }">
+                                            <div v-if="!isRecording && !recordedBlob">
+                                                <el-button type="primary" circle icon="Microphone" @click="startRecording" size="large"></el-button>
+                                                <div style="margin-top: 5px; color: #909399;">点击开始录音 (3-10秒)</div>
+                                            </div>
+                                            <div v-if="isRecording">
+                                                <el-button type="danger" circle icon="VideoPause" @click="stopRecording" size="large"></el-button>
+                                                <div style="margin-top: 5px; color: #F56C6C;">正在录音... {{ recordingTime }}s</div>
+                                            </div>
+                                            <div v-if="!isRecording && recordedBlob">
+                                                <el-button type="success" circle icon="VideoPlay" @click="playRecordedAudio" size="large"></el-button>
+                                                <el-button type="warning" circle icon="Delete" @click="resetRecording" size="large"></el-button>
+                                                <div style="margin-top: 5px; color: #67C23A;">录音完成 ({{ (recordedBlob.size / 1024).toFixed(1) }}KB)</div>
+                                            </div>
+                                        </div>
+                                    </el-tab-pane>
+                                </el-tabs>
+
+                                <el-form-item label="参考音频文本" style="margin-top: 15px;">
+                                    <div style="margin-bottom: 5px;">
+                                        <el-checkbox v-model="addInstructPrefix" title="CosyVoice3 需要特定前缀">自动添加 Instruct 前缀</el-checkbox>
+                                        <el-tooltip content="自动添加 'You are a helpful assistant.<|endofprompt|>' 前缀" placement="top">
+                                            <i class="el-icon-info" style="color: #909399; margin-left: 5px;"></i>
+                                        </el-tooltip>
+                                    </div>
+                                    <el-input 
+                                        type="textarea" 
+                                        v-model="promptTextRaw" 
+                                        :rows="3" 
+                                        placeholder="请输入参考音频中说的话（不包含前缀）">
+                                    </el-input>
+                                    <div style="font-size: 12px; color: #909399; margin-top: 5px;">
+                                        最终发送: {{ finalPromptText.substring(0, 50) }}...
+                                    </div>
+                                </el-form-item>
+                            </div>
+
+                            <el-divider></el-divider>
+                            
+                            <el-form-item label="高级设置">
+                                <el-checkbox v-model="streamEnabled">开启实时流式播放</el-checkbox>
+                            </el-form-item>
+                            
+                            <div style="font-size: 12px; color: #999;">
+                                <p>采样率: {{ serverConfig.output_sample_rate || 16000 }}Hz</p>
+                                <p>模型: {{ serverConfig.model || 'Unknown' }}</p>
+                            </div>
+
+                        </el-form>
+                    </el-card>
+                </el-col>
+
+                <!-- 右侧：合成面板 -->
+                <el-col :span="15">
+                    <el-card>
+                        <template #header>
+                            <div class="card-header">
+                                <span>💬 文本转语音</span>
+                                <el-button 
+                                    type="primary" 
+                                    @click="generateSpeech" 
+                                    :loading="isGenerating"
+                                    :disabled="!serverStatus">
+                                    {{ isGenerating ? '生成中...' : '开始合成' }}
+                                </el-button>
+                            </div>
+                        </template>
+
+                        <el-input
+                            type="textarea"
+                            :rows="6"
+                            placeholder="请输入要合成的文本..."
+                            v-model="text"
+                            maxlength="500"
+                            show-word-limit>
+                        </el-input>
+
+                        <!-- 播放状态可视化 -->
+                        <div style="margin-top: 20px; background: #f0f2f5; padding: 20px; border-radius: 8px; text-align: center;">
+                            <div v-if="isGenerating">
+                                <div style="color: #409EFF; font-weight: bold; margin-bottom: 10px;">🔊 正在生成并播放...</div>
+                                <el-progress :percentage="100" status="success" :indeterminate="true" :duration="1"></el-progress>
+                            </div>
+                            <!-- 确保 v-else-if 显示逻辑正确 -->
+                            <div v-else-if="finalAudioUrl" class="result-box">
+                                <div style="font-weight: bold; margin-bottom: 10px; color: #67C23A; display: flex; align-items: center; justify-content: center;">
+                                    <el-icon><SuccessFilled /></el-icon>
+                                    <span style="margin-left: 5px;">合成完成</span>
+                                </div>
+                                <audio :src="finalAudioUrl" controls style="width: 100%; margin: 10px 0;"></audio>
+                                <div style="margin-top: 10px; text-align: right;">
+                                    <a :href="finalAudioUrl" :download="`cosyvoice_${Date.now()}.wav`" style="text-decoration: none;">
+                                        <el-button type="primary" size="small" icon="Download">下载音频</el-button>
+                                    </a>
+                                </div>
+                            </div>
+                            <div v-else style="color: #909399;">
+                                暂无播放结果
+                            </div>
+                        </div>
+
+                        <!-- 日志面板 -->
+                        <div class="log-box" ref="logBox">
+                            <div v-for="(log, index) in logs" :key="index" class="log-line" :class="'log-' + log.type">
+                                [{{ log.time }}] {{ log.msg }}
+                            </div>
+                        </div>
+                    </el-card>
+                </el-col>
+            </el-row>
+        </div>
+    </div>
+
+    <!-- 引入 Vue 和 Element Plus -->
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+    <script src="https://unpkg.com/element-plus"></script>
+    <script src="https://unpkg.com/@element-plus/icons-vue"></script>
+
+    <script>
+        const { createApp, ref, computed, onMounted, reactive, nextTick, watch } = Vue;
+
+        // ================= 工具函数：生成 WAV Header =================
+        function writeString(view, offset, string) {
+            for (let i = 0; i < string.length; i++) {
+                view.setUint8(offset + i, string.charCodeAt(i));
+            }
+        }
+
+        function createWavFile(audioData, sampleRate) {
+            const WAV_HEADER_SIZE = 44;
+            const buffer = new ArrayBuffer(WAV_HEADER_SIZE + audioData.byteLength);
+            const view = new DataView(buffer);
+
+            // RIFF chunk descriptor
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + audioData.byteLength, true); // File size - 8
+            writeString(view, 8, 'WAVE');
+
+            // fmt sub-chunk
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true); // Subchunk1Size (16 for PCM)
+            view.setUint16(20, 1, true); // AudioFormat (1 for PCM)
+            view.setUint16(22, 1, true); // NumChannels (1 for Mono)
+            view.setUint32(24, sampleRate, true); // SampleRate
+            view.setUint32(28, sampleRate * 2, true); // ByteRate (SampleRate * NumChannels * BitsPerSample/8)
+            view.setUint16(32, 2, true); // BlockAlign (NumChannels * BitsPerSample/8)
+            view.setUint16(34, 16, true); // BitsPerSample (16)
+
+            // data sub-chunk
+            writeString(view, 36, 'data');
+            view.setUint32(40, audioData.byteLength, true); // Subchunk2Size
+
+            // Copy audio data
+            const wavBytes = new Uint8Array(buffer);
+            wavBytes.set(new Uint8Array(audioData), WAV_HEADER_SIZE);
+
+            return new Blob([wavBytes], { type: 'audio/wav' });
+        }
+
+
+        // ================= PCM 播放器类 =================
+        class PCMPlayer {
+            constructor(sampleRate = 16000) {
+                this.sampleRate = sampleRate;
+                this.audioContext = null;
+                this.isPlaying = false;
+                this.startTime = 0;
+            }
+
+            init() {
+                if (!this.audioContext) {
+                    this.audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                        sampleRate: this.sampleRate
+                    });
+                }
+                if (this.audioContext.state === 'suspended') {
+                    this.audioContext.resume();
+                }
+            }
+
+            reset() {
+                this.startTime = 0;
+                this.isPlaying = false;
+            }
+
+            playChunk(pcmData) {
+                if (!this.audioContext) this.init();
+
+                const buffer = this.audioContext.createBuffer(1, pcmData.length, this.sampleRate);
+                buffer.getChannelData(0).set(pcmData);
+
+                const source = this.audioContext.createBufferSource();
+                source.buffer = buffer;
+                source.connect(this.audioContext.destination);
+
+                const currentTime = this.audioContext.currentTime;
+                if (this.startTime < currentTime) {
+                    this.startTime = currentTime;
+                }
+                
+                source.start(this.startTime);
+                this.startTime += buffer.duration;
+                
+                this.isPlaying = true;
+                
+                source.onended = () => {
+                    if (this.audioContext.currentTime >= this.startTime - 0.1) {
+                        this.isPlaying = false;
+                    }
+                };
+            }
+
+            convertInt16ToFloat32(int16Buffer) {
+                const len = int16Buffer.length;
+                const float32 = new Float32Array(len);
+                for (let i = 0; i < len; i++) {
+                    const int16 = int16Buffer[i];
+                    float32[i] = int16 < 0 ? int16 / 0x8000 : int16 / 0x7FFF;
+                }
+                return float32;
+            }
+        }
+
+        const app = createApp({
+            setup() {
+                const serverUrl = ref('http://localhost:10096');
+                const serverStatus = ref(false);
+                const serverConfig = ref({});
+                const availableVoices = ref([]);
+                
+                const mode = ref('preset');
+                const cloneInputType = ref('file');
+                const selectedVoice = ref('');
+                
+                const promptTextRaw = ref('');
+                const addInstructPrefix = ref(true);
+                const INSTRUCT_PREFIX = "You are a helpful assistant.<|endofprompt|>";
+                
+                const promptFile = ref(null);
+                const text = ref('你好，我是CosyVoice智能语音助手。');
+                
+                const isGenerating = ref(false);
+                const isPlaying = ref(false);
+                const streamEnabled = ref(true);
+                const finalAudioUrl = ref('');
+
+                const logs = ref([]);
+                const logBox = ref(null);
+
+                const pcmPlayer = ref(null);
+
+                const isRecording = ref(false);
+                const recordingTime = ref(0);
+                const recordedBlob = ref(null);
+                let mediaRecorder = null;
+                let audioChunks = [];
+                let recordingTimer = null;
+
+                const finalPromptText = computed(() => {
+                    if (mode.value === 'preset') {
+                        return '';
+                    } else {
+                        if (addInstructPrefix.value && !promptTextRaw.value.startsWith('You are')) {
+                            return INSTRUCT_PREFIX + promptTextRaw.value;
+                        }
+                        return promptTextRaw.value;
+                    }
+                });
+
+                const addLog = (msg, type = 'info') => {
+                    const time = new Date().toLocaleTimeString();
+                    logs.value.push({ time, msg, type });
+                    nextTick(() => {
+                        if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight;
+                    });
+                };
+
+                const checkHealth = async () => {
+                    try {
+                        addLog(`正在连接服务: ${serverUrl.value}...`);
+                        const res = await fetch(`${serverUrl.value}/health`);
+                        if (res.ok) {
+                            const data = await res.json();
+                            serverStatus.value = true;
+                            serverConfig.value = data;
+                            availableVoices.value = data.available_voices || [];
+                            if (!selectedVoice.value && availableVoices.value.length > 0) {
+                                selectedVoice.value = data.default_voice || availableVoices.value[0];
+                            }
+                            addLog('服务连接成功', 'success');
+                            
+                            if (pcmPlayer.value) {
+                                pcmPlayer.value.sampleRate = data.output_sample_rate || 16000;
+                            } else {
+                                pcmPlayer.value = new PCMPlayer(data.output_sample_rate || 16000);
+                            }
+                        } else {
+                            throw new Error(res.statusText);
+                        }
+                    } catch (e) {
+                        serverStatus.value = false;
+                        addLog(`连接失败: ${e.message}`, 'error');
+                    }
+                };
+
+                const handleFileChange = (event) => {
+                    const file = event.target.files[0];
+                    if (file) {
+                        promptFile.value = file;
+                        addLog(`已选择文件: ${file.name}`, 'info');
+                    }
+                };
+
+                const handleModeChange = () => {
+                    addLog(`切换到: ${mode.value === 'preset' ? '预置音色' : '声音克隆'}`, 'info');
+                };
+
+                const handlePresetChange = () => {
+                };
+
+                const startRecording = async () => {
+                    try {
+                        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                        mediaRecorder = new MediaRecorder(stream);
+                        audioChunks = [];
+
+                        mediaRecorder.ondataavailable = (event) => {
+                            audioChunks.push(event.data);
+                        };
+
+                        mediaRecorder.onstop = () => {
+                            const blob = new Blob(audioChunks, { type: 'audio/wav' });
+                            recordedBlob.value = blob;
+                            const file = new File([blob], "recorded_audio.wav", { type: "audio/wav" });
+                            promptFile.value = file;
+                            addLog(`录音完成: ${file.size} bytes`, 'success');
+                            stream.getTracks().forEach(track => track.stop());
+                        };
+
+                        mediaRecorder.start();
+                        isRecording.value = true;
+                        recordingTime.value = 0;
+                        
+                        recordingTimer = setInterval(() => {
+                            recordingTime.value++;
+                        }, 1000);
+                        
+                        addLog('开始录音...', 'info');
+                    } catch (e) {
+                        addLog(`无法启动录音: ${e.message}`, 'error');
+                        ElementPlus.ElMessage.error('无法访问麦克风，请检查权限');
+                    }
+                };
+
+                const stopRecording = () => {
+                    if (mediaRecorder && isRecording.value) {
+                        mediaRecorder.stop();
+                        isRecording.value = false;
+                        clearInterval(recordingTimer);
+                    }
+                };
+
+                const resetRecording = () => {
+                    recordedBlob.value = null;
+                    promptFile.value = null;
+                    recordingTime.value = 0;
+                };
+
+                const playRecordedAudio = () => {
+                    if (recordedBlob.value) {
+                        const audioUrl = URL.createObjectURL(recordedBlob.value);
+                        const audio = new Audio(audioUrl);
+                        audio.play();
+                    }
+                };
+
+                const generateSpeech = async () => {
+                    if (!text.value.trim()) {
+                        ElementPlus.ElMessage.warning('请输入要合成的文本');
+                        return;
+                    }
+
+                    if (!pcmPlayer.value) pcmPlayer.value = new PCMPlayer(serverConfig.value.output_sample_rate || 16000);
+                    pcmPlayer.value.init();
+                    pcmPlayer.value.reset();
+
+                    isGenerating.value = true;
+                    isPlaying.value = true;
+                    finalAudioUrl.value = ''; // 清空旧的URL
+                    
+                    const formData = new FormData();
+                    formData.append('text', text.value);
+
+                    if (mode.value === 'preset') {
+                        formData.append('voice_id', selectedVoice.value);
+                        addLog(`使用预置音色: ${selectedVoice.value}`);
+                    } else {
+                        if (cloneInputType.value === 'file' && !promptFile.value) {
+                             ElementPlus.ElMessage.warning('请选择参考音频文件'); isGenerating.value=false; return;
+                        }
+                        if (cloneInputType.value === 'mic' && !recordedBlob.value) {
+                             ElementPlus.ElMessage.warning('请先录制参考音频'); isGenerating.value=false; return;
+                        }
+                        if (!promptTextRaw.value.trim()) {
+                            ElementPlus.ElMessage.warning('请输入参考音频对应的文本'); isGenerating.value=false; return;
+                        }
+
+                        formData.append('custom_prompt', finalPromptText.value); // 使用 custom_prompt
+                        
+                        if (!promptFile.value && cloneInputType.value === 'mic' && recordedBlob.value) {
+                             promptFile.value = new File([recordedBlob.value], "mic_record.wav", { type: "audio/wav" });
+                        }
+                        formData.append('prompt_wav', promptFile.value);
+                        
+                        addLog('使用克隆音色 (Zero-shot)');
+                    }
+
+                    addLog('开始请求语音合成...', 'info');
+
+                    try {
+                        const response = await fetch(`${serverUrl.value}/tts/stream`, {
+                            method: 'POST',
+                            body: formData
+                        });
+
+                        if (!response.ok) {
+                            const errText = await response.text();
+                            throw new Error(errText || response.statusText);
+                        }
+
+                        addLog('连接建立，开始接收音频流...', 'success');
+
+                        const reader = response.body.getReader();
+                        let totalBytes = 0;
+                        let chunks = []; 
+
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+
+                            totalBytes += value.length;
+                            chunks.push(value); 
+
+                            const int16Data = new Int16Array(value.buffer, value.byteOffset, value.byteLength / 2);
+                            const float32Data = pcmPlayer.value.convertInt16ToFloat32(int16Data);
+                            pcmPlayer.value.playChunk(float32Data);
+                        }
+
+                        addLog(`合成结束，共接收 ${(totalBytes / 1024).toFixed(1)}KB 数据`, 'success');
+                        
+                        // 生成 WAV
+                        const totalLen = chunks.reduce((acc, curr) => acc + curr.length, 0);
+                        const mergedBuffer = new Uint8Array(totalLen);
+                        let offset = 0;
+                        for (const chunk of chunks) {
+                            mergedBuffer.set(chunk, offset);
+                            offset += chunk.length;
+                        }
+
+                        const wavBlob = createWavFile(mergedBuffer.buffer, serverConfig.value.output_sample_rate || 16000);
+                        // 强制更新 URL
+                        const url = URL.createObjectURL(wavBlob);
+                        console.log("Generated Audio URL:", url);
+                        finalAudioUrl.value = url;
+                        addLog('音频文件已生成，可下载', 'success');
+
+                    } catch (e) {
+                        addLog(`合成出错: ${e.message}`, 'error');
+                        isPlaying.value = false;
+                    } finally {
+                        isGenerating.value = false;
+                        // 延迟一点时间确保UI刷新
+                        setTimeout(() => {
+                           if (pcmPlayer.value && pcmPlayer.value.startTime <= pcmPlayer.value.audioContext.currentTime) {
+                                isPlaying.value = false;
+                            }
+                        }, 1000);
+                    }
+                };
+
+                onMounted(() => {
+                    checkHealth();
+                });
+
+                return {
+                    serverUrl,
+                    serverStatus,
+                    serverConfig,
+                    availableVoices,
+                    mode,
+                    cloneInputType,
+                    selectedVoice,
+                    
+                    promptTextRaw,
+                    addInstructPrefix,
+                    finalPromptText,
+                    
+                    promptFile,
+                    text,
+                    isGenerating,
+                    isPlaying,
+                    streamEnabled,
+                    finalAudioUrl,
+                    logs,
+                    logBox,
+                    checkHealth,
+                    handleFileChange,
+                    handleModeChange,
+                    handlePresetChange,
+                    
+                    isRecording,
+                    recordingTime,
+                    recordedBlob,
+                    startRecording,
+                    stopRecording,
+                    resetRecording,
+                    playRecordedAudio,
+                    
+                    generateSpeech
+                };
+            }
+        });
+
+        for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
+            app.component(key, component)
+        }
+        app.use(ElementPlus);
+        app.mount('#app');
+    </script>
+</body>
+</html>
